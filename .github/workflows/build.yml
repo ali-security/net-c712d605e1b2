@@ -1,0 +1,214 @@
+name: build-and-test
+
+# golang.org/x/net has no upstream GitHub Actions CI (it is tested on the Go
+# project's LUCI builders with `go test ./...`). This workflow mirrors that:
+# build every package, run the full test suite on linux/macos/windows, and
+# produce the proxy-compatible module zip with golang.org/x/mod/zip.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run (empty = full suite)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Create module zip
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          # Pack from a copy of the tree without this CI workflow, which is not
+          # part of the published module.
+          SRC="$RUNNER_TEMP/modsrc"
+          mkdir -p "$SRC"
+          git archive HEAD | tar -x -C "$SRC"
+          # Upstream ships no .github directory, so drop it entirely.
+          rm -rf "$SRC/.github"
+          HELPER="$RUNNER_TEMP/create_mod"
+          mkdir -p "$HELPER"
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          mkdir -p "$GITHUB_WORKSPACE/build_output"
+          (cd "$HELPER" && go mod init example.com/createmod && go get golang.org/x/mod@v0.30.0 \
+            && go run . golang.org/x/net v0.59.0 "$SRC" "$GITHUB_WORKSPACE/build_output/v0.59.0.zip")
+          unzip -l build_output/v0.59.0.zip | tail -1
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -o pipefail
+          LOG="$RUNNER_TEMP/test.log"
+          if [ -n "$TEST_FILTER" ]; then
+            go test -v -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$LOG"
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$LOG" || { echo "selected test $t did not run"; exit 1; }
+            done
+          else
+            # Small test2json reporter: prints package results, failure output,
+            # every skipped test with its t.Skip reason, and the pass/fail/skip totals.
+            REP="$RUNNER_TEMP/testreport"
+            mkdir -p "$REP"
+            cat > "$REP/main.go" <<'EOF'
+          package main
+
+          import (
+          	"bufio"
+          	"encoding/json"
+          	"fmt"
+          	"os"
+          	"regexp"
+          	"sort"
+          	"strings"
+          )
+
+          type ev struct {
+          	Action, Package, Test, Output string
+          }
+
+          var msgRe = regexp.MustCompile(`^\s+\S+\.go:\d+: (.*)$`)
+
+          func main() {
+          	f, err := os.Open(os.Args[1])
+          	if err != nil {
+          		panic(err)
+          	}
+          	out := map[string][]string{}
+          	skips := map[string][]string{}
+          	var pass, fail, skip, top, pkgOK, pkgFail int
+          	var failed []string
+          	sc := bufio.NewScanner(f)
+          	sc.Buffer(make([]byte, 1<<20), 1<<26)
+          	for sc.Scan() {
+          		var e ev
+          		if json.Unmarshal(sc.Bytes(), &e) != nil {
+          			fmt.Println(sc.Text())
+          			continue
+          		}
+          		key := e.Package + " " + e.Test
+          		switch e.Action {
+          		case "output":
+          			out[key] = append(out[key], strings.TrimRight(e.Output, "\n"))
+          		case "pass":
+          			if e.Test == "" {
+          				pkgOK++
+          				fmt.Printf("ok   %s\n", e.Package)
+          			} else {
+          				pass++
+          				if !strings.Contains(e.Test, "/") {
+          					top++
+          				}
+          			}
+          		case "fail":
+          			if e.Test == "" {
+          				pkgFail++
+          				fmt.Printf("FAIL %s\n", e.Package)
+          				for _, l := range out[key] {
+          					fmt.Println("    " + l)
+          				}
+          			} else {
+          				fail++
+          				failed = append(failed, key)
+          				fmt.Printf("--- FAIL: %s\n", key)
+          				for _, l := range out[key] {
+          					fmt.Println("    " + l)
+          				}
+          			}
+          		case "skip":
+          			if e.Test == "" {
+          				fmt.Printf("?    %s [no test files]\n", e.Package)
+          				continue
+          			}
+          			skip++
+          			reason := "(t.SkipNow, no message)"
+          			for _, l := range out[key] {
+          				if m := msgRe.FindStringSubmatch(l); m != nil {
+          					reason = m[1]
+          				}
+          			}
+          			r := e.Package + ": " + reason
+          			skips[r] = append(skips[r], e.Test)
+          		}
+          	}
+          	fmt.Println("===== SKIPPED TESTS (one line per reason: package: reason -> tests) =====")
+          	var reasons []string
+          	for r := range skips {
+          		reasons = append(reasons, r)
+          	}
+          	sort.Strings(reasons)
+          	for _, r := range reasons {
+          		ts := skips[r]
+          		sort.Strings(ts)
+          		shown := ts
+          		more := ""
+          		if len(ts) > 8 {
+          			shown = ts[:8]
+          			more = fmt.Sprintf(" ... and %d more", len(ts)-8)
+          		}
+          		fmt.Printf("SKIP [%d] %s -> %s%s\n", len(ts), r, strings.Join(shown, ", "), more)
+          	}
+          	fmt.Printf("===== TEST SUMMARY (%s) =====\n", os.Getenv("RUNNER_OS"))
+          	fmt.Printf("top-level tests passed: %d\n", top)
+          	fmt.Printf("tests+subtests passed: %d, failed: %d, skipped: %d\n", pass, fail, skip)
+          	fmt.Printf("packages ok: %d, packages FAIL: %d\n", pkgOK, pkgFail)
+          	for _, t := range failed {
+          		fmt.Println("FAILED: " + t)
+          	}
+          }
+          EOF
+            (cd "$REP" && go mod init example.com/testreport > /dev/null 2>&1 && go build -o "$REP/testreport$(go env GOEXE)" .)
+            go test -json ./... > "$LOG" 2>&1 && rc=0 || rc=$?
+            "$REP/testreport$(go env GOEXE)" "$LOG"
+            exit "$rc"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          name: module-zip
+          path: build_output/v0.59.0.zip
+          if-no-files-found: error
